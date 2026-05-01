@@ -11,7 +11,7 @@
 # That generator emits typed stubs directly from Rust
 # signatures — no hand-editing, no drift.
 import os
-from typing import Dict, List, Optional, Sequence, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 __version__: str
 
@@ -87,6 +87,46 @@ def serialize_file(
     Returns:
         (`NoneType`):
             On success return None
+    """
+    pass
+
+@staticmethod
+def serialize_file_lazy(
+    descriptors: List[Tuple[str, str, Sequence[int], int]],
+    filename: Union[str, "os.PathLike[str]"],
+    fetch_data: Callable[[str], Any],
+    metadata: Optional[Dict[str, str]] = None,
+) -> None:
+    """
+    Streaming serialization to file. Builds the safetensors header from the
+    provided descriptors and then calls `fetch_data` once per tensor — in
+    offset order — to produce that tensor's bytes, writing them straight to
+    the file before invoking the next call. This bounds peak memory by the
+    largest single tensor rather than by the full state dict, which is the
+    key win for saving GPU models without paying a full host-RAM duplicate
+    upfront.
+
+    Args:
+        descriptors (`List[Tuple[str, str, Sequence[int], int]]`):
+            For each tensor: `(name, dtype, shape, data_len)`. `dtype` uses
+            the same constructor-style names accepted by `TensorSpec`
+            (e.g. `"float32"`, `"bfloat16"`). `data_len` is the byte count
+            that `fetch_data` MUST return for that tensor.
+        filename (`str`, or `os.PathLike`):
+            Path to the file to write into.
+        fetch_data (`Callable[[str], Any]`):
+            Called with a tensor name; must return any object exposing the
+            buffer protocol (numpy array, memoryview, bytes, …) carrying
+            exactly `data_len` bytes for that tensor. May also return a
+            2-tuple `(buffer, keep_alive)` to keep an underlying object
+            alive while the buffer is read; the returned object is dropped
+            before the next call.
+        metadata (`Dict[str, str]`, *optional*):
+            The optional purely text annotations.
+
+    Returns:
+        (`NoneType`):
+            On success returns None.
     """
     pass
 

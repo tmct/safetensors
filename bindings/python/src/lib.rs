@@ -15,10 +15,18 @@ use safetensors::View;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
+
+/// Maximum size in bytes for the JSON header. Must match the value enforced by
+/// the safetensors core (`safetensors::tensor::MAX_HEADER_SIZE`).
+const MAX_HEADER_SIZE: usize = 100_000_000;
+/// Size in bytes of the leading little-endian u64 that records the header
+/// length. Must match `safetensors::tensor::N_LEN`.
+const N_LEN: usize = std::mem::size_of::<u64>();
 
 static TORCH_MODULE: OnceLock<Py<PyModule>> = OnceLock::new();
 static NUMPY_MODULE: OnceLock<Py<PyModule>> = OnceLock::new();
@@ -252,6 +260,178 @@ fn serialize_file(
         .map_err(|e| SafetensorError::new_err(format!("Error while serializing: {e}")))
     })?;
 
+    Ok(())
+}
+
+/// Streaming serialization to file: builds the header from descriptors and
+/// then invokes the supplied Python `fetch_data` callable once per tensor —
+/// in offset order — to retrieve and write that tensor's raw bytes.
+///
+/// This avoids the 2x peak host RAM that the eager path would otherwise
+/// require for non-CPU tensors, which today must be materialized in CPU
+/// memory before any byte is written. With this entry point, the caller can
+/// allocate exactly one tensor's CPU copy at a time, write it, and free it
+/// before producing the next one.
+///
+/// Args:
+///     descriptors (`List[Tuple[str, str, List[int], int]]`):
+///         For each tensor: `(name, dtype, shape, data_len_in_bytes)`.
+///         `dtype` uses the same constructor-style names accepted by
+///         `TensorSpec` (e.g. `"float32"`, `"bfloat16"`, `"float4_e2m1fn_x2"`).
+///         `data_len` is the byte count that the file will reserve for the
+///         tensor; `fetch_data` MUST return exactly that many bytes for the
+///         tensor.
+///     filename (`str`, or `os.PathLike`):
+///         Path to the file to write into.
+///     fetch_data (`Callable[[str], object]`):
+///         Called with the tensor name. Must return either:
+///           * a plain int — the raw memory address of `data_len` contiguous
+///             bytes for that tensor, or
+///           * a 2-tuple `(data_ptr_int, keep_alive)` — same pointer plus an
+///             arbitrary Python object the binding holds for the duration of
+///             the write so the caller can attach a torch tensor (or any
+///             buffer-owner) and have it freed once Rust no longer needs the
+///             pointer. The returned object is dropped before the next call,
+///             which is what lets the caller materialize and discard one CPU
+///             staging buffer at a time when streaming a non-CPU model.
+///     metadata (`Dict[str, str]`, *optional*):
+///         The optional purely text annotations.
+///
+/// Returns:
+///     (`NoneType`):
+///         On success returns None.
+#[pyfunction]
+#[pyo3(signature = (descriptors, filename, fetch_data, metadata=None))]
+fn serialize_file_lazy(
+    py: Python<'_>,
+    descriptors: Vec<(String, String, Vec<usize>, usize)>,
+    filename: PathBuf,
+    fetch_data: Py<PyAny>,
+    metadata: Option<HashMap<String, String>>,
+) -> PyResult<()> {
+    // 1) Parse dtypes and apply the same F4 last-dim doubling as `TensorSpec::new`,
+    //    so the header records the logical (element-count) shape regardless of
+    //    whether the caller passed storage shape or logical shape.
+    let mut parsed: Vec<(String, Dtype, Vec<usize>, usize)> = Vec::with_capacity(descriptors.len());
+    for (name, dtype_str, shape, data_len) in descriptors {
+        let dtype = parse_dtype_str(&dtype_str)?;
+        let mut shape = shape;
+        if dtype == Dtype::F4 && !shape.is_empty() {
+            let n = shape.len();
+            shape[n - 1] = shape[n - 1].checked_mul(2).ok_or_else(|| {
+                SafetensorError::new_err(format!(
+                    "F4 last-dim {} doubled to logical shape overflows usize",
+                    shape[n - 1]
+                ))
+            })?;
+        }
+        parsed.push((name, dtype, shape, data_len));
+    }
+
+    // 2) Sort by descending dtype alignment, then by name. Mirrors `prepare`
+    //    in the safetensors core (`safetensors/src/tensor.rs`) so the on-disk
+    //    layout is identical to the eager `serialize_file` path.
+    parsed.sort_by(|(lname, ldtype, _, _), (rname, rdtype, _, _)| {
+        rdtype.cmp(ldtype).then(lname.cmp(rname))
+    });
+
+    // 3) Assign offsets and build the header. Names are kept in offset order
+    //    so the streaming write loop below can call `fetch_data` once per
+    //    tensor in the order their bytes appear in the file.
+    let mut hmetadata: Vec<(String, TensorInfo)> = Vec::with_capacity(parsed.len());
+    let mut ordered: Vec<(String, usize)> = Vec::with_capacity(parsed.len());
+    let mut offset: usize = 0;
+    for (name, dtype, shape, data_len) in &parsed {
+        let next = offset
+            .checked_add(*data_len)
+            .ok_or_else(|| SafetensorError::new_err("Tensor data offsets overflow usize"))?;
+        let info = TensorInfo {
+            dtype: *dtype,
+            shape: shape.clone(),
+            data_offsets: (offset, next),
+        };
+        offset = next;
+        hmetadata.push((name.clone(), info));
+        ordered.push((name.clone(), *data_len));
+    }
+    let total_data_bytes = offset;
+
+    let safetensors_metadata = Metadata::new(metadata, hmetadata)
+        .map_err(|e| SafetensorError::new_err(format!("Error while serializing: {e}")))?;
+    let mut header_bytes = serde_json::to_string(&safetensors_metadata)
+        .map_err(|e| SafetensorError::new_err(format!("Error while serializing header: {e}")))?
+        .into_bytes();
+    let aligned = header_bytes.len().next_multiple_of(N_LEN);
+    header_bytes.resize(aligned, b' ');
+    if aligned > MAX_HEADER_SIZE {
+        return Err(SafetensorError::new_err("Header too large"));
+    }
+    let n_header = aligned as u64;
+    let total_size = N_LEN
+        .checked_add(header_bytes.len())
+        .and_then(|v| v.checked_add(total_data_bytes))
+        .ok_or_else(|| SafetensorError::new_err("Total file size overflows usize"))?;
+
+    // 4) Open the destination file, preallocate its final size, and apply the
+    //    same macOS F_NOCACHE optimization the eager path uses.
+    let file = File::create(&filename)?;
+    file.set_len(total_size as u64)?;
+
+    #[cfg(target_os = "macos")]
+    unsafe {
+        use std::os::fd::AsRawFd;
+        libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
+    }
+
+    let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+    writer.write_all(n_header.to_le_bytes().as_ref())?;
+    writer.write_all(&header_bytes)?;
+
+    // 5) Stream tensor data. For each tensor: invoke the Python callback,
+    //    read the raw pointer it returns, write to disk while releasing the
+    //    GIL, then drop the Python object so the underlying allocation
+    //    (e.g. a fresh CPU copy of a GPU tensor) can be reclaimed before the
+    //    next tensor is fetched.
+    for (name, expected_len) in &ordered {
+        if *expected_len == 0 {
+            continue;
+        }
+
+        let buf_obj = fetch_data.call1(py, (name,))?;
+
+        // Accept either `int` (just the data pointer) or `(int, keep_alive)`.
+        // The keep-alive form lets callers ship a torch tensor (or any
+        // buffer-owning object) along with the pointer; the binding holds
+        // that object for the duration of the write, then drops it before
+        // the next call so the staging buffer is reclaimed promptly.
+        let data_ptr: u64 = if let Ok((ptr, _keep_alive)) =
+            buf_obj.extract::<(u64, Py<PyAny>)>(py)
+        {
+            ptr
+        } else {
+            buf_obj.extract::<u64>(py).map_err(|e| {
+                SafetensorError::new_err(format!(
+                    "fetch_data for {name:?} must return either an int data pointer or a \
+                     2-tuple `(data_ptr_int, keep_alive)`: {e}"
+                ))
+            })?
+        };
+
+        // SAFETY: `buf_obj` (and whatever keep-alive it carries) is alive for
+        // the entire `py.detach` block below, so the pointer is valid for
+        // `expected_len` bytes. The caller is responsible for keeping the
+        // underlying buffer immutable for the duration of the call.
+        let slice: &[u8] =
+            unsafe { core::slice::from_raw_parts(data_ptr as *const u8, *expected_len) };
+
+        py.detach(|| writer.write_all(slice))?;
+
+        // Drop the Python object before the next iteration so any keep-alive
+        // it carries (e.g. a per-tensor CPU staging buffer) is released now.
+        drop(buf_obj);
+    }
+
+    py.detach(|| writer.flush())?;
     Ok(())
 }
 
@@ -1956,6 +2136,7 @@ impl _safe_open_handle {
 fn _safetensors_rust(m: &PyBound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(serialize, m)?)?;
     m.add_function(wrap_pyfunction!(serialize_file, m)?)?;
+    m.add_function(wrap_pyfunction!(serialize_file_lazy, m)?)?;
     m.add_function(wrap_pyfunction!(deserialize, m)?)?;
     m.add_class::<TensorSpec>()?;
     m.add_class::<safe_open>()?;

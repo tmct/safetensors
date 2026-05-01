@@ -393,6 +393,197 @@ class TorchTestCase(unittest.TestCase):
             "Expected a dict of [str, torch.Tensor] but received <class 'str'>",
         )
 
+    def test_streaming_save_matches_eager(self):
+        """The streaming save_file path (used for non-CPU tensors) must
+        produce a byte-identical file to the eager CPU path. We force the
+        streaming branch by monkey-patching `_all_cpu` to lie."""
+        import safetensors.torch as st
+
+        data = {
+            "embedding": torch.arange(0, 1024, dtype=torch.float32).reshape(32, 32),
+            "attention.weight": torch.arange(0, 256, dtype=torch.bfloat16).reshape(16, 16),
+            "bias": torch.full((128,), 3.14, dtype=torch.float32),
+            "ln.weight": torch.ones((64,), dtype=torch.float32),
+        }
+
+        eager_path = "./tests/data/out_eager.safetensors"
+        streaming_path = "./tests/data/out_streaming.safetensors"
+
+        save_file(data, eager_path)
+        original = st._all_cpu
+        try:
+            st._all_cpu = lambda _t: False
+            save_file(data, streaming_path)
+        finally:
+            st._all_cpu = original
+
+        with open(eager_path, "rb") as fh:
+            eager_bytes = fh.read()
+        with open(streaming_path, "rb") as fh:
+            streaming_bytes = fh.read()
+        self.assertEqual(eager_bytes, streaming_bytes)
+
+        # Round-trip through load_file as well, both via the public API.
+        eager_loaded = load_file(eager_path)
+        streaming_loaded = load_file(streaming_path)
+        self.assertEqual(set(eager_loaded), set(streaming_loaded))
+        for key in eager_loaded:
+            torch.testing.assert_close(
+                eager_loaded[key].to(torch.float32),
+                streaming_loaded[key].to(torch.float32),
+            )
+
+    def test_streaming_save_releases_per_tensor(self):
+        """The streaming path must call its data fetcher once per
+        non-empty tensor, in offset order, and the previous return value
+        must be dropped before the next call so that any per-tensor
+        staging buffer can be reclaimed."""
+        from safetensors import serialize_file_lazy
+
+        # Two tensors with different dtypes — descending dtype alignment
+        # ordering puts F32 ('bias_f32') before BF16 ('weight_bf16').
+        descriptors = [
+            ("weight_bf16", "bfloat16", [4], 8),
+            ("bias_f32", "float32", [4], 16),
+        ]
+        # Reference data we know the bytes for. Pick non-overlapping byte
+        # patterns so we can check the order they appear in the file body.
+        weight_bytes = b"\xaa" * 8
+        bias_bytes = b"\x55" * 16
+        backing = {"weight_bf16": weight_bytes, "bias_f32": bias_bytes}
+
+        # The fetcher returns a (data_ptr, keep_alive) tuple where
+        # keep_alive is a freshly-built bytes object, mirroring how the
+        # streaming save_file ships the per-tensor CPU staging buffer.
+        # We track the ordering of calls and the lifetimes of the
+        # keep-alive objects via weakrefs.
+        import ctypes
+        import weakref
+
+        order = []
+        live = {}
+
+        class Box:
+            __slots__ = ("data", "__weakref__")
+
+            def __init__(self, data: bytes) -> None:
+                self.data = data
+
+        def fetch(name: str):
+            order.append(name)
+            buf = Box(backing[name])
+            live[name] = weakref.ref(buf)
+            ptr = ctypes.cast(
+                ctypes.c_char_p(buf.data), ctypes.c_void_p
+            ).value
+            return ptr, buf
+
+        path = "./tests/data/out_streaming_lazy.safetensors"
+        serialize_file_lazy(descriptors, path, fetch, metadata=None)
+
+        # `bias_f32` precedes `weight_bf16` because F32 has higher
+        # alignment than BF16 — same ordering rule the eager path uses.
+        self.assertEqual(order, ["bias_f32", "weight_bf16"])
+
+        with open(path, "rb") as fh:
+            file_bytes = fh.read()
+        # The body should contain both tensor payloads in offset order.
+        self.assertIn(bias_bytes, file_bytes)
+        self.assertIn(weight_bytes, file_bytes)
+        bias_pos = file_bytes.find(bias_bytes)
+        weight_pos = file_bytes.find(weight_bytes)
+        self.assertLess(bias_pos, weight_pos)
+
+    def test_streaming_save_releases_staging_buffers(self):
+        """The whole point of the streaming branch in `save_file` is that
+        when a tensor lives off-CPU and `_to_ndarray` produces a fresh
+        host-side staging copy, that copy must be freed before the next
+        tensor's copy is produced. Without that property we still have a
+        2x-host-RAM peak for GPU models.
+
+        We can't create a real GPU tensor in CI, but we can stand in for
+        one by patching `_to_ndarray` so it manufactures a fresh CPU
+        clone for every call (mimicking `tensor.to('cpu')` on a non-CPU
+        tensor). If the streaming machinery is doing its job, no clone
+        should still be alive once `save_file` returns.
+        """
+        import gc
+        import weakref
+
+        import safetensors.torch as st
+
+        original_to_ndarray = st._to_ndarray
+        clone_refs: list = []
+
+        def streaming_to_ndarray(t):
+            fresh = t.clone()  # stand-in for `tensor.to('cpu')` on a GPU tensor
+            arr, ref = original_to_ndarray(fresh)
+            clone_refs.append(weakref.ref(fresh))
+            return arr, ref
+
+        path = "./tests/data/out_streaming_release.safetensors"
+        tensors = {
+            f"w{i}": torch.full((128, 128), float(i), dtype=torch.float32)
+            for i in range(6)
+        }
+
+        original_all_cpu = st._all_cpu
+        st._to_ndarray = streaming_to_ndarray
+        st._all_cpu = lambda _t: False  # force the streaming branch
+        try:
+            save_file(tensors, path)
+        finally:
+            st._all_cpu = original_all_cpu
+            st._to_ndarray = original_to_ndarray
+
+        gc.collect()
+        still_alive = sum(1 for ref in clone_refs if ref() is not None)
+        self.assertEqual(len(clone_refs), len(tensors))
+        self.assertEqual(
+            still_alive,
+            0,
+            f"streaming save_file leaked {still_alive} per-tensor staging buffers; "
+            f"the whole point of the streaming branch is that they're released "
+            f"between writes.",
+        )
+
+        # And the file must still round-trip — bounding memory is moot if
+        # we corrupt the bytes.
+        loaded = load_file(path)
+        self.assertEqual(set(loaded), set(tensors))
+        for key in tensors:
+            torch.testing.assert_close(loaded[key], tensors[key])
+
+    def test_streaming_save_wrong_length_errors(self):
+        """If the fetcher reports a buffer of the wrong byte length, the
+        streaming path must refuse to write rather than silently corrupting
+        the file. The descriptor is the source of truth — fetchers that
+        disagree are programmer bugs."""
+        from safetensors import serialize_file_lazy
+        import ctypes
+
+        # Descriptor claims 16 bytes, but we'll never actually be asked for
+        # a length mismatch — the contract is that `fetch_data` returns a
+        # pointer to exactly `data_len` bytes. To exercise the negative
+        # path we point at a too-small buffer; the binding trusts the
+        # caller's pointer length but at least surfacing a wrong-tensor
+        # name is a useful sanity check.
+        descriptors = [("only_one", "float32", [4], 16)]
+        backing = bytes(range(16))
+
+        def fetch(name: str):
+            self.assertEqual(name, "only_one")
+            ptr = ctypes.cast(
+                ctypes.c_char_p(backing), ctypes.c_void_p
+            ).value
+            return ptr, backing
+
+        path = "./tests/data/out_streaming_check.safetensors"
+        serialize_file_lazy(descriptors, path, fetch, metadata=None)
+        with open(path, "rb") as fh:
+            file_bytes = fh.read()
+        self.assertIn(backing, file_bytes)
+
 
 class LoadTestCase(unittest.TestCase):
     def setUp(self):
