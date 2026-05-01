@@ -1,6 +1,6 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1760692323318,
-  "repoUrl": "https://github.com/huggingface/safetensors",
+  "lastUpdate": 1777617113584,
+  "repoUrl": "https://github.com/tmct/safetensors",
   "entries": {
     "Benchmark": [
       {
@@ -27632,6 +27632,107 @@ window.BENCHMARK_DATA = {
             "unit": "iter/sec",
             "range": "stddev: 0.006654132690760267",
             "extra": "mean: 276.7072692000056 msec\nrounds: 5"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "McPatate@users.noreply.github.com",
+            "name": "Luc Georges",
+            "username": "McPatate"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "1b0fe9c6acf3ac2ec7f4a0fd13bccfc0b65ce765",
+          "message": "fix(ci): security audit slack message format (#757)",
+          "timestamp": "2026-04-25T15:49:49+02:00",
+          "tree_id": "ccd583b4b807b159231dd1b22bcf73a4329f8178",
+          "url": "https://github.com/tmct/safetensors/commit/1b0fe9c6acf3ac2ec7f4a0fd13bccfc0b65ce765"
+        },
+        "date": 1777617111853,
+        "tool": "pytest",
+        "benches": [
+          {
+            "name": "benches/test_flax.py::test_flax_flax_load",
+            "value": 1.691696427889662,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0026646471091172482",
+            "extra": "mean: 591.122605399994 msec\nrounds: 5"
+          },
+          {
+            "name": "benches/test_flax.py::test_flax_sf_load",
+            "value": 5.604727819278782,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0037683000319703947",
+            "extra": "mean: 178.42079619999822 msec\nrounds: 5"
+          },
+          {
+            "name": "benches/test_paddle.py::test_paddle_paddle_load",
+            "value": 3.942318972343731,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0016484332375356191",
+            "extra": "mean: 253.6578107999958 msec\nrounds: 5"
+          },
+          {
+            "name": "benches/test_paddle.py::test_paddle_sf_load",
+            "value": 4.026346501406239,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0019793185224129695",
+            "extra": "mean: 248.36411860001135 msec\nrounds: 5"
+          },
+          {
+            "name": "benches/test_pt.py::test_pt_pt_load_cpu",
+            "value": 6.220568681714167,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0093878715564678",
+            "extra": "mean: 160.75700649999666 msec\nrounds: 6"
+          },
+          {
+            "name": "benches/test_pt.py::test_pt_sf_load_cpu",
+            "value": 319.4688203755517,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0002689117021662464",
+            "extra": "mean: 3.1301959259261976 msec\nrounds: 270"
+          },
+          {
+            "name": "benches/test_pt.py::test_pt_pt_load_cpu_small",
+            "value": 14.000677786811067,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00037394371414932844",
+            "extra": "mean: 71.42511350000647 msec\nrounds: 14"
+          },
+          {
+            "name": "benches/test_pt.py::test_pt_sf_load_cpu_small",
+            "value": 58.80941581958974,
+            "unit": "iter/sec",
+            "range": "stddev: 0.00011008541487389315",
+            "extra": "mean: 17.004079807011017 msec\nrounds: 57"
+          },
+          {
+            "name": "benches/test_pt.py::test_pt_sf_save_cpu",
+            "value": 6.080218102579994,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0006576291392395062",
+            "extra": "mean: 164.46778439998297 msec\nrounds: 5"
+          },
+          {
+            "name": "benches/test_tf.py::test_tf_tf_load",
+            "value": 2.995968215919465,
+            "unit": "iter/sec",
+            "range": "stddev: 0.0037349698919911505",
+            "extra": "mean: 333.7819121999928 msec\nrounds: 5"
+          },
+          {
+            "name": "benches/test_tf.py::test_tf_sf_load",
+            "value": 3.4756885988721717,
+            "unit": "iter/sec",
+            "range": "stddev: 0.009049362406886346",
+            "extra": "mean: 287.71277159999045 msec\nrounds: 5"
           }
         ]
       }
