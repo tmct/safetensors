@@ -10,6 +10,7 @@ from safetensors import (
     safe_open,
     serialize,
     serialize_file,
+    serialize_file_lazy,
 )
 
 
@@ -291,6 +292,12 @@ def save_file(
     please be wary when calling `save_file` and modifying tensors referenced in the `tensors` dict concurrently;
     it may lead to corrupted files.
 
+    For tensors that live on a non-CPU device (CUDA, MPS, …) the implementation
+    streams the GPU→CPU copy: at most one tensor's CPU staging buffer is alive
+    at a time, instead of materializing the entire state dict in host RAM
+    before any byte hits the disk. This bounds peak host memory by the largest
+    single tensor rather than by the full model size.
+
     Args:
         tensors (`Dict[str, torch.Tensor]`):
             The incoming tensors. Tensors need to be contiguous and dense.
@@ -314,10 +321,24 @@ def save_file(
     save_file(tensors, "model.safetensors")
     ```
     """
-    keep_references_alive = []  # to avoid garbage collection of temporary numpy arrays while we write to disk
-    serialize_file(
-        _flatten_as_ptr(tensors, keep_references_alive), filename, metadata=metadata
-    )
+    if not isinstance(tensors, dict):
+        raise ValueError(
+            f"Expected a dict of [str, torch.Tensor] but received {type(tensors)}"
+        )
+
+    if _all_cpu(tensors):
+        # CPU fast path: every tensor's bytes are already in host RAM, so the
+        # eager flattener can hand the Rust serializer a raw pointer and the
+        # streaming BufWriter writes them straight out — no extra copy.
+        keep_references_alive = []
+        serialize_file(
+            _flatten_as_ptr(tensors, keep_references_alive), filename, metadata=metadata
+        )
+        return
+
+    # Streaming path: defer each tensor's GPU→CPU copy until just before its
+    # bytes are written, freeing the staging buffer before the next tensor.
+    _serialize_file_streaming(tensors, filename, metadata)
 
 
 def load_file(
@@ -577,3 +598,54 @@ def _flatten_as_ptr(
             data_len=arr.nbytes,
         )
     return flattened
+
+
+def _all_cpu(tensors: Dict[str, torch.Tensor]) -> bool:
+    for v in tensors.values():
+        if not isinstance(v, torch.Tensor):
+            return False
+        if v.device.type != "cpu":
+            return False
+    return True
+
+
+def _serialize_file_streaming(
+    tensors: Dict[str, torch.Tensor],
+    filename: Union[str, os.PathLike],
+    metadata: Optional[Dict[str, str]],
+) -> None:
+    # Up-front validation matches the eager path so we surface the same errors
+    # before we touch the destination file.
+    _evaluate_tensors_for_save(tensors)
+    for k, v in tensors.items():
+        if not v.is_contiguous():
+            raise ValueError(
+                f"You are trying to save a non contiguous tensor: `{k}` which is not allowed."
+                " It either means you are trying to save tensors which are reference of each"
+                " other in which case it's recommended to save only the full tensors, and"
+                " reslice at load time, or simply call `.contiguous()` on your tensor to pack"
+                " it before saving."
+            )
+
+    descriptors: List[Tuple[str, str, List[int], int]] = []
+    for k, v in tensors.items():
+        nbytes = v.nelement() * _SIZE[v.dtype]
+        descriptors.append(
+            (k, str(v.dtype).split(".")[-1], list(v.shape), nbytes)
+        )
+
+    def fetch(name: str):
+        # Materialize this tensor's bytes only now, just before they are
+        # written. The previous call's return value has already been dropped
+        # by the Rust caller, so the previous tensor's CPU staging buffer
+        # (if any) has been reclaimed.
+        v = tensors[name]
+        arr, ref = _to_ndarray(v)
+        # `(data_ptr, keep_alive)` — Rust uses the pointer for one
+        # `write_all` and then drops `keep_alive`, which is what releases
+        # the CPU copy `ref` before the next tensor is fetched. The numpy
+        # `arr` is just the byte view that gave us the pointer; the data
+        # itself is owned by `ref`.
+        return arr.ctypes.data, (arr, ref)
+
+    serialize_file_lazy(descriptors, os.fspath(filename), fetch, metadata=metadata)
